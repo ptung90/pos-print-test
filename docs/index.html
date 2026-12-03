@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Test in bill</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; background: #f4f4f5; color: #111; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p.hint { margin: 0 0 12px; color: #555; font-size: 14px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: center; }
+  button, select { font-size: 16px; padding: 12px 14px; border-radius: 8px; border: 1px solid #ccc; background: #fff; }
+  button.primary { background: #2563eb; color: #fff; border-color: #2563eb; }
+  button:disabled { opacity: .45; }
+  #status { font-family: monospace; font-size: 13px; white-space: pre-wrap; background: #fff; border: 1px solid #ddd;
+            border-radius: 8px; padding: 8px; min-height: 40px; margin-bottom: 12px; }
+  #preview, #sim { background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.25); max-width: 100%; display: block; }
+  .cols { display: flex; gap: 24px; flex-wrap: wrap; align-items: flex-start; }
+  .cap { font-size: 13px; color: #555; margin-bottom: 6px; }
+  #printArea { display: none; }
+  @media print {
+    @page { margin: 0; }
+    body { padding: 0; background: #fff; }
+    .screen { display: none; }
+    #printArea { display: block; }
+    #printArea img { width: 100%; display: block; }
+  }
+</style>
+</head>
+<body>
+<div class="screen">
+  <h1>Test in bill</h1>
+  <p class="hint">Bill được vẽ thành ảnh (để in đúng dấu tiếng Việt), rồi gửi xuống máy in.</p>
+
+  <div class="row">
+    <label>Khổ giấy
+      <select id="paper">
+        <option value="384">58mm (384 chấm)</option>
+        <option value="576">80mm (576 chấm)</option>
+      </select>
+    </label>
+    <label id="deviceWrap" style="display:none">Máy in
+      <select id="device"></select>
+    </label>
+  </div>
+
+  <div class="row">
+    <button class="primary" id="btnApp">In bằng app (máy in gắn sẵn)</button>
+    <button id="btnDialog">In qua hộp thoại Android</button>
+    <button id="btnRawbt">In qua app RawBT (thử)</button>
+    <button id="btnSim">Giả lập máy in</button>
+  </div>
+
+  <div id="status"></div>
+  <div class="cols">
+    <div><div class="cap">Bill vẽ trên màn hình</div><canvas id="preview"></canvas></div>
+    <div id="simWrap" style="display:none"><div class="cap">Máy in giả lập (đọc lại từ byte ESC/POS)</div><canvas id="sim"></canvas></div>
+  </div>
+</div>
+<div id="printArea"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const bridge = window.PosPrinter; // only exists inside the Android test app
+const log = msg => { $('status').textContent = new Date().toLocaleTimeString('vi-VN') + '  ' + msg + '\n' + $('status').textContent; };
+
+const SAMPLE = {
+  shop: 'QUÁN CÀ PHÊ ĐẸP',
+  address: '123 Nguyễn Trãi, Q.1, TP.HCM',
+  phone: 'ĐT: 0900 000 000',
+  code: 'HD000123',
+  items: [
+    { name: 'Cà phê sữa đá', qty: 2, price: 25000 },
+    { name: 'Bạc xỉu nóng', qty: 1, price: 29000 },
+    { name: 'Trà đào cam sả size L thêm thạch đào', qty: 1, price: 45000 },
+    { name: 'Bánh mì ốp la', qty: 3, price: 20000 }
+  ],
+  discount: 10000
+};
+
+const money = n => n.toLocaleString('vi-VN');
+
+// ---------- Draw the bill onto a canvas (width = printer dots) ----------
+function renderBill(width) {
+  const scale = width / 384;              // fonts tuned for 58mm, scaled for 80mm
+  const pad = Math.round(6 * scale);
+  const tmp = document.createElement('canvas');
+  tmp.width = width; tmp.height = 3000;
+  const ctx = tmp.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, width, tmp.height);
+  ctx.fillStyle = '#000'; ctx.textBaseline = 'top';
+  let y = pad;
+
+  const font = (size, bold) => { ctx.font = `${bold ? 'bold ' : ''}${Math.round(size * scale)}px sans-serif`; return Math.round(size * scale * 1.3); };
+  const center = (text, size, bold) => { const lh = font(size, bold); ctx.textAlign = 'center'; ctx.fillText(text, width / 2, y); y += lh; };
+  const leftRight = (l, r, size, bold) => {
+    const lh = font(size, bold);
+    ctx.textAlign = 'left'; ctx.fillText(l, pad, y);
+    ctx.textAlign = 'right'; ctx.fillText(r, width - pad, y);
+    y += lh;
+  };
+  const wrap = (text, maxW) => {
+    const words = text.split(' '); const lines = []; let line = '';
+    for (const w of words) {
+      const t = line ? line + ' ' + w : w;
+      if (ctx.measureText(t).width > maxW && line) { lines.push(line); line = w; } else line = t;
+    }
+    if (line) lines.push(line);
+    return lines;
+  };
+  const rule = () => { ctx.fillRect(pad, y + 4 * scale, width - 2 * pad, Math.max(1, Math.round(2 * scale))); y += Math.round(12 * scale); };
+
+  center(SAMPLE.shop, 26, true);
+  center(SAMPLE.address, 18);
+  center(SAMPLE.phone, 18);
+  y += 6 * scale;
+  center('HÓA ĐƠN BÁN HÀNG', 24, true);
+  center(`Số: ${SAMPLE.code} - ${new Date().toLocaleString('vi-VN')}`, 17);
+  rule();
+
+  let total = 0;
+  for (const it of SAMPLE.items) {
+    const lh = font(20, true);
+    ctx.textAlign = 'left';
+    for (const line of wrap(it.name, width - 2 * pad)) { ctx.fillText(line, pad, y); y += lh; }
+    const sum = it.qty * it.price; total += sum;
+    leftRight(`  ${it.qty} x ${money(it.price)}`, money(sum), 20);
+  }
+  rule();
+  leftRight('Tổng tiền hàng', money(total), 20);
+  leftRight('Giảm giá', '-' + money(SAMPLE.discount), 20);
+  leftRight('THANH TOÁN', money(total - SAMPLE.discount) + 'đ', 26, true);
+  rule();
+  center('Cảm ơn quý khách, hẹn gặp lại!', 20);
+  center('Mật khẩu wifi: camonquykhach', 17);
+  y += pad;
+
+  const out = $('preview');
+  out.width = width; out.height = Math.ceil(y);
+  out.getContext('2d').drawImage(tmp, 0, 0);
+  return out;
+}
+
+// ---------- Canvas -> ESC/POS raster bytes (GS v 0) ----------
+function toEscPos(canvas) {
+  const w = canvas.width, h = canvas.height;
+  const px = canvas.getContext('2d').getImageData(0, 0, w, h).data;
+  const bw = Math.ceil(w / 8);
+  const out = [0x1b, 0x40];                       // ESC @  (reset)
+  const BAND = 128;                               // send in bands; small printer buffers
+  for (let y0 = 0; y0 < h; y0 += BAND) {
+    const bh = Math.min(BAND, h - y0);
+    out.push(0x1d, 0x76, 0x30, 0x00, bw & 255, bw >> 8, bh & 255, bh >> 8);
+    for (let y = y0; y < y0 + bh; y++) {
+      for (let bx = 0; bx < bw; bx++) {
+        let b = 0;
+        for (let bit = 0; bit < 8; bit++) {
+          const x = bx * 8 + bit;
+          if (x >= w) continue;
+          const i = (y * w + x) * 4;
+          const lum = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+          if (lum < 160) b |= 0x80 >> bit;
+        }
+        out.push(b);
+      }
+    }
+  }
+  out.push(0x1b, 0x64, 0x04);                     // feed 4 lines
+  out.push(0x1d, 0x56, 0x42, 0x00);               // cut (ignored by printers without a cutter)
+  return new Uint8Array(out);
+}
+
+function toBase64(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+const currentBill = () => renderBill(parseInt($('paper').value, 10));
+
+// ---------- 1. Android test app bridge (built-in printer) ----------
+window.onPrintResult = (ok, msg) => log((ok ? 'OK: ' : 'LỖI: ') + msg);
+
+function setupBridge() {
+  if (!bridge) {
+    $('btnApp').disabled = true;
+    log('Đang chạy trên trình duyệt thường: nút "In bằng app" chỉ dùng được trong app test Android.');
+    return;
+  }
+  let devices = [];
+  try { devices = JSON.parse(bridge.listDevices()); } catch (e) { log('Không đọc được danh sách Bluetooth: ' + e); }
+  const sel = $('device');
+  sel.innerHTML = '';
+  for (const d of devices) {
+    const o = document.createElement('option');
+    o.value = d.address; o.textContent = `${d.name} (${d.address})`;
+    if (/innerprinter/i.test(d.name) || d.address === '00:11:22:33:44:55') o.selected = true;
+    sel.appendChild(o);
+  }
+  $('deviceWrap').style.display = '';
+  log(devices.length
+    ? `Tìm thấy ${devices.length} thiết bị Bluetooth đã ghép đôi.`
+    : 'Không thấy thiết bị Bluetooth nào. Hãy BẬT Bluetooth trên máy rồi mở lại app.');
+}
+
+$('btnApp').onclick = () => {
+  const bytes = toEscPos(currentBill());
+  log(`Gửi ${bytes.length} byte tới ${$('device').value || 'InnerPrinter'}...`);
+  bridge.print(toBase64(bytes), $('device').value || '');
+};
+
+// ---------- 2. Android print dialog (window.print) ----------
+$('btnDialog').onclick = () => {
+  const url = currentBill().toDataURL('image/png');
+  $('printArea').innerHTML = `<img src="${url}">`;
+  log('Mở hộp thoại in. Trong danh sách máy in, chọn máy in của máy POS nếu có.');
+  setTimeout(() => window.print(), 100);
+};
+
+// ---------- 3. RawBT app (third-party print service) ----------
+$('btnRawbt').onclick = () => {
+  const b64 = toBase64(toEscPos(currentBill()));
+  log('Chuyển sang app RawBT...');
+  location.href = 'intent:base64,' + b64 + '#Intent;scheme=rawbt;package=ru.a402d.rawbtprinter;end;';
+};
+
+// ---------- 4. Printer simulator: decode the ESC/POS bytes back into an image ----------
+// Reads only what toEscPos() emits (ESC @, GS v 0 bands, ESC d, GS V). Anything else is reported.
+function simulate(bytes) {
+  const bands = []; let i = 0, feed = 0;
+  while (i < bytes.length) {
+    if (bytes[i] === 0x1b && bytes[i + 1] === 0x40) { i += 2; continue; }
+    if (bytes[i] === 0x1b && bytes[i + 1] === 0x64) { feed += bytes[i + 2]; i += 3; continue; }
+    if (bytes[i] === 0x1d && bytes[i + 1] === 0x56) { i += bytes[i + 2] >= 65 ? 4 : 3; continue; }
+    if (bytes[i] === 0x1d && bytes[i + 1] === 0x76 && bytes[i + 2] === 0x30) {
+      const bw = bytes[i + 4] | (bytes[i + 5] << 8), bh = bytes[i + 6] | (bytes[i + 7] << 8);
+      bands.push({ bw, bh, data: bytes.subarray(i + 8, i + 8 + bw * bh) });
+      i += 8 + bw * bh; continue;
+    }
+    throw new Error(`Byte lạ 0x${bytes[i].toString(16)} tại vị trí ${i}`);
+  }
+  const w = Math.max(...bands.map(b => b.bw * 8));
+  const lineDots = 30;
+  const h = bands.reduce((s, b) => s + b.bh, 0) + feed * lineDots;
+  const c = $('sim'); c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  const img = ctx.createImageData(w, h); img.data.fill(255);
+  let y0 = 0;
+  for (const b of bands) {
+    for (let y = 0; y < b.bh; y++) for (let x = 0; x < b.bw * 8; x++) {
+      if (b.data[y * b.bw + (x >> 3)] & (0x80 >> (x & 7))) {
+        const p = ((y0 + y) * w + x) * 4; img.data[p] = img.data[p + 1] = img.data[p + 2] = 0;
+      }
+    }
+    y0 += b.bh;
+  }
+  ctx.putImageData(img, 0, 0);
+  return { bands: bands.length, w, h };
+}
+
+$('btnSim').onclick = () => {
+  const bytes = toEscPos(currentBill());
+  try {
+    const r = simulate(bytes);
+    $('simWrap').style.display = '';
+    log(`Giả lập: ${bytes.length} byte, ${r.bands} dải ảnh, khổ ${r.w} chấm, dài ${r.h} chấm (~${(r.h / 8).toFixed(0)}mm giấy).`);
+  } catch (e) { log('LỖI giả lập: ' + e.message); }
+};
+
+$('paper').onchange = () => { currentBill(); if ($('simWrap').style.display === '') $('btnSim').click(); };
+currentBill();
+setupBridge();
+</script>
+</body>
+</html>
